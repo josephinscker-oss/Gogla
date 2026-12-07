@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gogla VR Test (Stage 0)</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #101418; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- Renderer (kept light for Quest 2) ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x101418);
+scene.fog = new THREE.Fog(0x101418, 6, 14);
+
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.05, 30);
+camera.position.set(0, 1.6, 2.2);
+
+// ---------- Lights ----------
+scene.add(new THREE.HemisphereLight(0xcfe3ff, 0x2a2f36, 1.1));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(2, 4, 2);
+scene.add(sun);
+
+// ---------- Room ----------
+const matFloor = new THREE.MeshStandardMaterial({ color: 0x2b3138 });
+const matWall = new THREE.MeshStandardMaterial({ color: 0x3a434d });
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), matFloor);
+floor.rotation.x = -Math.PI / 2;
+scene.add(floor);
+[[0, 1.5, -4, 8, 3, 0.2], [0, 1.5, 4, 8, 3, 0.2], [-4, 1.5, 0, 0.2, 3, 8], [4, 1.5, 0, 0.2, 3, 8]]
+  .forEach(([x, y, z, w, h, d]) => {
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), matWall);
+    wall.position.set(x, y, z);
+    scene.add(wall);
+  });
+
+// ---------- Table ----------
+const TABLE = { x: 0, z: -1.2, w: 1.4, d: 0.7, top: 0.8 };
+const table = new THREE.Mesh(
+  new THREE.BoxGeometry(TABLE.w, TABLE.top, TABLE.d),
+  new THREE.MeshStandardMaterial({ color: 0x5a4632 })
+);
+table.position.set(TABLE.x, TABLE.top / 2, TABLE.z);
+scene.add(table);
+
+// ---------- Grabbable "resources" (placeholder blocks) ----------
+const colors = [0x9aa0a6, 0xb87333, 0xffd24a, 0xb06cff, 0x4aa8ff, 0x3ddc84];
+const SIZE = 0.12;
+const cubes = colors.map((c, i) => {
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(SIZE, SIZE, SIZE),
+    new THREE.MeshStandardMaterial({ color: c })
+  );
+  m.position.set(-0.5 + i * 0.2, TABLE.top + SIZE / 2 + 0.01, TABLE.z);
+  m.userData = { held: null, vel: new THREE.Vector3() };
+  scene.add(m);
+  return m;
+});
+
+// ---------- Hands (controllers) ----------
+const tmp = new THREE.Vector3();
+const hands = [0, 1].map(i => {
+  const ctrl = renderer.xr.getController(i);
+  const ball = new THREE.Mesh(
+    new THREE.SphereGeometry(0.04, 16, 12),
+    new THREE.MeshStandardMaterial({ color: 0xe8b86d })
+  );
+  ctrl.add(ball);
+  ctrl.userData = { prev: new THREE.Vector3(), vel: new THREE.Vector3(), holding: null };
+  ctrl.addEventListener('selectstart', () => grab(ctrl));
+  ctrl.addEventListener('squeezestart', () => grab(ctrl));
+  ctrl.addEventListener('selectend', () => release(ctrl));
+  ctrl.addEventListener('squeezeend', () => release(ctrl));
+  scene.add(ctrl);
+  return ctrl;
+});
+
+function grab(ctrl) {
+  if (ctrl.userData.holding) return;
+  ctrl.getWorldPosition(tmp);
+  let best = null, bestD = 0.18;
+  for (const c of cubes) {
+    if (c.userData.held) continue;
+    const d = c.position.distanceTo(tmp);
+    if (d < bestD) { best = c; bestD = d; }
+  }
+  if (best) {
+    ctrl.attach(best);
+    best.userData.held = ctrl;
+    best.userData.vel.set(0, 0, 0);
+    ctrl.userData.holding = best;
+  }
+}
+
+function release(ctrl) {
+  const c = ctrl.userData.holding;
+  if (!c) return;
+  scene.attach(c);
+  c.userData.held = null;
+  c.userData.vel.copy(ctrl.userData.vel);
+  ctrl.userData.holding = null;
+}
+
+// ---------- Loop ----------
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  // track hand velocity so thrown blocks keep momentum
+  for (const h of hands) {
+    h.getWorldPosition(tmp);
+    h.userData.vel.copy(tmp).sub(h.userData.prev).divideScalar(dt || 1);
+    h.userData.prev.copy(tmp);
+  }
+
+  // simple physics for blocks that are not held
+  for (const c of cubes) {
+    if (c.userData.held) continue;
+    const v = c.userData.vel;
+    v.y -= 9.8 * dt;
+    c.position.addScaledVector(v, dt);
+
+    const onTable =
+      Math.abs(c.position.x - TABLE.x) < TABLE.w / 2 &&
+      Math.abs(c.position.z - TABLE.z) < TABLE.d / 2 &&
+      c.position.y - SIZE / 2 > TABLE.top - 0.15;
+    const ground = (onTable ? TABLE.top : 0) + SIZE / 2;
+    if (c.position.y < ground) {
+      c.position.y = ground;
+      v.y = 0;
+      v.x *= 0.8;
+      v.z *= 0.8;
+    }
+    c.position.x = THREE.MathUtils.clamp(c.position.x, -3.8, 3.8);
+    c.position.z = THREE.MathUtils.clamp(c.position.z, -3.8, 3.8);
+  }
+
+  renderer.render(scene, camera);
+});
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
